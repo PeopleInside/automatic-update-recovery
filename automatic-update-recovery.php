@@ -3,7 +3,7 @@
  * Plugin Name: Automatic Update Recovery
  * Plugin URI:  https://github.com/PeopleInside/automatic-update-recovery
  * Description: Attempts controlled recovery updates when eligible plugin updates remain pending, featuring GitHub self-update, email alerts, and cron diagnostics.
- * Version:     1.4.1
+ * Version:     1.4.2
  * Requires at least: 6.5
  * Tested up to:      7.1.4
  * Requires PHP:      7.4
@@ -19,7 +19,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 final class Automatic_Update_Recovery {
-	const VERSION            = '1.4.1';
+	const VERSION            = '1.4.2';
 	const CRON_HOOK          = 'aur_recovery_check';
 	const STATE_OPTION       = 'aur_recovery_state';
 	const LOG_OPTION         = 'aur_recovery_log';
@@ -273,6 +273,10 @@ final class Automatic_Update_Recovery {
 			)
 		);
 
+		$before_plugins = get_plugins();
+		$before_version = isset( $before_plugins[ $plugin_file ]['Version'] ) ? (string) $before_plugins[ $plugin_file ]['Version'] : '';
+		$attempt_start  = time();
+
 		try {
 			$result = $updater->update( 'plugin', $item );
 		} catch ( Throwable $error ) {
@@ -301,7 +305,14 @@ final class Automatic_Update_Recovery {
 				wp_mail( $admin_email, '[AUR] Update Successful: ' . $plugin_file, $msg );
 			}
 		} else {
-			$message                = self::result_message( $result );
+			$message  = self::result_message( $result );
+			$details  = '';
+			if ( ! is_wp_error( $result ) && $result ) {
+				// Updater reported success but the version did not change: inspect the installed files.
+				$diagnosis = self::diagnose_unchanged_version( $plugin_file, $before_version, $after_version, (string) $record['target'], $attempt_start );
+				$message   = $diagnosis['definitive'] ? $diagnosis['summary'] : $message . ' ' . $diagnosis['summary'];
+				$details   = $diagnosis['details'];
+			}
 			$record['last_status']  = 'failed';
 			$record['last_message'] = $message;
 			$state[ $plugin_file ]  = $record;
@@ -312,11 +323,105 @@ final class Automatic_Update_Recovery {
 			// 2. (L'opzione "solo dopo esaurimento tentativi" è DISATTIVA) OPPURE (i tentativi hanno raggiunto il massimo)
 			if ( $email_on_fail && ( ! $email_final_fail_only || $record['attempts'] >= $max_attempts ) ) {
 				$mail_msg = sprintf( "Plugin: %s\nTarget: %s\nAttempt: %d/%d\nError: %s", $plugin_file, $record['target'], $record['attempts'], $max_attempts, $message );
+				if ( '' !== $details ) {
+					$mail_msg .= "\n\nDiagnosis:\n" . $details;
+				}
 				wp_mail( $admin_email, '[AUR] Update Failed: ' . $plugin_file, $mail_msg );
 			}
 		}
 
 		self::save_state( $state );
+	}
+
+	/**
+	 * Explains why an update reported success while the installed version did not change.
+	 * Inspects the files actually present on disk after the update.
+	 *
+	 * @return array{summary:string,details:string,definitive:bool}
+	 */
+	private static function diagnose_unchanged_version( $plugin_file, $before_version, $after_version, $target, $attempt_start ) {
+		$main_file = trailingslashit( WP_PLUGIN_DIR ) . $plugin_file;
+		$dir       = dirname( $main_file );
+		$lines     = array();
+
+		$lines[] = sprintf( 'Version before update: %s', '' !== $before_version ? $before_version : 'unknown' );
+		$lines[] = sprintf( 'Version declared by installed files: %s', '' !== $after_version ? $after_version : 'unknown' );
+		$lines[] = sprintf( 'Expected (target) version: %s', $target );
+
+		// 1. Were the files rewritten by this update?
+		$rewritten = false;
+		if ( is_readable( $main_file ) ) {
+			$mtime     = (int) filemtime( $main_file );
+			$rewritten = $mtime >= ( $attempt_start - 5 );
+			$lines[]   = sprintf( 'Main file last modified: %s (%s by this attempt).', gmdate( 'Y-m-d H:i:s', $mtime ) . ' UTC', $rewritten ? 'rewritten' : 'NOT rewritten' );
+		} else {
+			$lines[] = 'Main plugin file is not readable after the update.';
+		}
+
+		// 2. Other version markers shipped in the package.
+		$stable = '';
+		$readme = $dir . '/readme.txt';
+		if ( is_readable( $readme ) && preg_match( '/^\s*Stable tag:\s*([^\s]+)/mi', (string) file_get_contents( $readme, false, null, 0, 8192 ), $m ) ) {
+			$stable  = $m[1];
+			$lines[] = sprintf( 'readme.txt "Stable tag": %s', $stable );
+		}
+		$constants = array();
+		if ( is_readable( $main_file ) && preg_match_all( "/define\(\s*['\"][A-Z0-9_]*VERSION[A-Z0-9_]*['\"]\s*,\s*['\"]([0-9][^'\"]*)['\"]/i", (string) file_get_contents( $main_file, false, null, 0, 65536 ), $mm ) ) {
+			$constants = array_unique( $mm[1] );
+			$lines[]   = sprintf( 'Version constants in main file: %s', implode( ', ', $constants ) );
+		}
+
+		// 3. Is there another copy of the same plugin in a different folder with the target version?
+		$other = '';
+		$name  = '';
+		$all   = get_plugins();
+		if ( isset( $all[ $plugin_file ]['Name'] ) ) {
+			$name = $all[ $plugin_file ]['Name'];
+			foreach ( $all as $file => $data ) {
+				if ( $file !== $plugin_file && $data['Name'] === $name && version_compare( $data['Version'], $target, '>=' ) ) {
+					$other = $file;
+					break;
+				}
+			}
+		}
+
+		// Verdict.
+		if ( '' !== $other ) {
+			$summary = sprintf( 'Cause: the package was installed in a different folder (%s) instead of replacing this plugin. The ZIP folder name does not match the installed plugin folder.', $other );
+		} elseif ( $rewritten && version_compare( $after_version, $target, '<' ) ) {
+			// Which version markers did the developer forget to bump?
+			$stale = array( sprintf( 'plugin header "Version" (%s)', $after_version ) );
+			if ( '' !== $stable && version_compare( $stable, $target, '<' ) ) {
+				$stale[] = sprintf( 'readme.txt "Stable tag" (%s)', $stable );
+			}
+			foreach ( $constants as $const_version ) {
+				if ( version_compare( $const_version, $target, '<' ) ) {
+					$stale[] = sprintf( 'version constant in code (%s)', $const_version );
+					break;
+				}
+			}
+			$label   = '' !== $name ? $name : $plugin_file;
+			$summary = sprintf(
+				'The update itself succeeded, but the version stays at %1$s because of an error in the plugin "%2$s": its developer released %3$s without updating the version number everywhere. Still showing the old version: %4$s. This is not a problem with your site; the developer must publish a corrected release.',
+				$after_version,
+				$label,
+				$target,
+				implode( '; ', $stale )
+			);
+		} elseif ( ! $rewritten && is_readable( $main_file ) ) {
+			$summary = 'Cause: plugin files were not replaced. Possible reasons: the download URL serves an old/cached ZIP, file permissions prevent overwriting, or a caching layer (OPcache) serves stale files.';
+		} else {
+			$summary = 'Cause could not be determined automatically; see details.';
+		}
+
+		$lines[] = '';
+		$lines[] = $summary;
+
+		return array(
+			'summary'    => $summary,
+			'details'    => implode( "\n", $lines ),
+			'definitive' => 0 !== strpos( $summary, 'Cause could not' ),
+		);
 	}
 
 	private static function new_record( $target_version ) {

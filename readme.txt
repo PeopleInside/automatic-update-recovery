@@ -3,7 +3,7 @@ Contributors: peopleinside
 Requires at least: 6.5
 Tested up to: 7.1.4
 Requires PHP: 7.4
-Stable tag: 1.4.1
+Stable tag: 1.4.2
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -68,6 +68,10 @@ This software is provided "AS IS", without any warranty. While it has been teste
 You use this software entirely at your own risk. The authors and contributors are not liable for any damages, data loss, or unexpected behavior resulting from its use, modification, or distribution. Always review and test the code independently before deploying it in critical or production environments.
 
 == Changelog ==
+
+= 1.4.2 =
+* **New**: When an update reports success but the installed version does not change, the plugin now inspects the installed files and explains the likely cause in the log and in the failure email. If the plugin developer shipped a release without bumping the version everywhere (header, readme Stable tag, version constants), the message says the update succeeded and names which version markers are outdated. Other causes detected: wrong ZIP folder name, files not replaced, stale cache.
+* **Improvement**: The failure email now includes a "Diagnosis" section with before/after versions, file modification time, readme "Stable tag" and version constants.
 
 = 1.4.1 =
 * **Fix**: Implemented scoped filesystem initialization to prevent "Could not access filesystem" (`fs_unavailable`) errors during background (WP-Cron/CLI) updates. This also allows the recovery system to successfully update third-party plugins that may have custom updater issues.
